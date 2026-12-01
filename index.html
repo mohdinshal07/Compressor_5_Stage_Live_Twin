@@ -902,6 +902,7 @@ function step(measIn, dtIn){
   const Z = S.zero;
   if (S.source === 'remote'){ /* the operator's zero is used as received */ }
   else if (meas.N < 50 && meas.Pin != null && meas.Pout != null){
+    if (S.source === 'live' && performance.now() < LINK.settleAt){ Z.buf = []; Z.restT = 0; }
     Z.restT = (Z.restT || 0) + dt;
     if (Z.restT > 1.0){ Z.buf.push([meas.Pout - meas.Pin, meas.Tout != null && meas.Tin != null ? meas.Tout - meas.Tin : 0]); if (Z.buf.length > 60) Z.buf.shift(); }
     if (Z.restT > 5 && Z.buf.length >= 30 && (!Z.ok || S.t - Z.at > 600)) zeroNow(true);
@@ -958,8 +959,19 @@ function step(measIn, dtIn){
   }
   S.prevU = u ?? S.prevU; S.prevN = meas.N;
 }
+// Opening the port can restart the ESP32, and INFO restarts its sensors: the inlet temperature then reads wrong for a while.
+// Live zeroing waits for a fixed time after either event, and until the temperature difference has stopped drifting.
+const SETTLE_MS = 20000, ZERO_DRIFT_K = 0.05;
+function zeroWait(){
+  if (S.source !== 'live') return '';
+  const left = Math.ceil((LINK.settleAt - performance.now())/1000), b = S.zero.buf;
+  if (left > 0) return `Sensors are settling after a start or INFO: ${left} s left. Keep the rotor stopped.`;
+  if (b.length < 40) return 'Collecting readings at rest for the sensor zero. Keep the rotor stopped.';
+  const n = Math.floor(b.length/2), avg = a => a.reduce((s, v) => s + v[1], 0)/a.length;
+  return Math.abs(avg(b.slice(-n)) - avg(b.slice(0, n))) > ZERO_DRIFT_K ? 'The sensor temperatures are still changing. Wait for them to settle and keep the rotor stopped.' : '';
+}
 function zeroNow(auto){
-  const Z = S.zero; if (Z.buf.length < 10) return false;
+  const Z = S.zero; if (Z.buf.length < 10 || zeroWait()) return false;
   Z.dP = Z.buf.reduce((s, v) => s + v[0], 0)/Z.buf.length; Z.dT = Z.buf.reduce((s, v) => s + v[1], 0)/Z.buf.length; Z.ok = true; Z.at = S.t; Z.auto = !!auto;
   return true;
 }
@@ -1010,7 +1022,7 @@ function evaluateAlarms(meas, est, z){
   if (S.surge > 0) out.push(['alarm', 'Surge: the operating point is beyond the surge line. Open the outlet or lower the speed.']);
   else if (est.SM < 0.03 && meas.N > 3000) out.push(['warn', `Surge margin ${(est.SM*100).toFixed(1)} %: close to surge.`]);
   if (est.extrap && meas.N > 1000) out.push(['warn', `Outside the ROM's valid range (2,000–${N_DOM[1].toLocaleString()} rpm corrected, outlet ${Math.round(PHI_DOM[0]*100)}–${Math.round(PHI_DOM[1]*100)} %).`]);
-  if (!S.zero.ok && meas.Pin != null && meas.Pout != null) out.push(['warn', 'Sensors not cross-calibrated yet: keep the rotor stopped for 5 s (or press Zero sensors). Until then ΔP carries the sensor offset.']);
+  if (!S.zero.ok && meas.Pin != null && meas.Pout != null) out.push(['warn', zeroWait() || 'Sensors not cross-calibrated yet: keep the rotor stopped for 5 s (or press Zero sensors). Until then ΔP carries the sensor offset.']);
   // coast-down drag trend
   const L = S.cd.last;
   if (L && L.ratio > 2.5) out.push(['alarm', `Mechanical drag ${L.ratio.toFixed(1)}× the healthy baseline (coast-down). Stop and check the bearings, lock-nut preload and blade-tip rub before the shaft seizes.`]);
@@ -1416,7 +1428,7 @@ function plot(ctx, W, H, tok, spec, fsScale = 1){
    Inside an embedded view the browser may refuse USB access; the standalone page (docs/index.html) works.
    ===================================================================================================== */
 const LINK = {port: null, reader: null, writer: null, connected: false, queue: [], lastRx: 0, lastT: null, n: 0, info: [], console: [], rec: null,
-  lastAuto: 0, lastHB: 0, limReq: null, limTx: 0, limTries: 0, last: null, lastCtl: null, error: ''};
+  lastAuto: 0, lastHB: 0, limReq: null, limTx: 0, limTries: 0, settleAt: 0, last: null, lastCtl: null, error: ''};
 const serialSupported = () => typeof navigator !== 'undefined' && 'serial' in navigator;
 function linkLog(dir, text){ LINK.console.push(`${new Date().toLocaleTimeString()} ${dir} ${text}`); if (LINK.console.length > 200) LINK.console.shift(); if (typeof renderConsole === 'function') renderConsole(); }
 async function linkConnect(){
@@ -1429,7 +1441,7 @@ async function linkConnect(){
       : e && e.name === 'NotFoundError' ? 'No port chosen.' : 'Could not open the port: ' + (e && e.message ? e.message : e);
     LINK.port = null; return false;
   }
-  LINK.connected = true; LINK.error = ''; LINK.queue = []; LINK.lastRx = performance.now(); LINK.lastT = null; LINK.last = null; LINK.limReq = null; serialClear();
+  LINK.connected = true; LINK.error = ''; LINK.queue = []; LINK.lastRx = performance.now(); LINK.lastT = null; LINK.last = null; LINK.limReq = null; LINK.settleAt = performance.now() + SETTLE_MS; serialClear();
   const enc = new TextEncoderStream(); enc.readable.pipeTo(LINK.port.writable).catch(() => {}); LINK.writer = enc.writable.getWriter();
   linkSend('INFO');
   readLoop();
@@ -1463,7 +1475,9 @@ function handleLine(line){
   line = safeLine(line); serialAdd(line);
   if (!line.startsWith('{')){ linkLog('←', line); return; }
   let d; try { d = JSON.parse(line); } catch (e){ return; }
+  if (d.info === 'boot' || d.info === 'sensors') LINK.settleAt = performance.now() + SETTLE_MS;
   if (d.info){ LINK.info.push(d); linkLog('←', line); return; }
+  if (LINK.last && d.t < LINK.last.t) LINK.settleAt = performance.now() + SETTLE_MS;       // its clock went back: the ESP32 restarted
   LINK.lastRx = performance.now(); LINK.n++; LINK.last = d; shareFeed(d);
   LINK.queue.push(d); if (LINK.queue.length > 50) LINK.queue.shift();
   if (LINK.rec) LINK.rec.rows.push(rowFromMsg(d));
@@ -1899,7 +1913,7 @@ $('#stop-btn').addEventListener('click', () => {
 $('#btn-reset').addEventListener('click', () => { if (S.source !== 'rig'){ toast('Reset applies to the virtual rig'); return; } resetRig(); preZero(); toast('Virtual rig reset'); });
 $('#btn-zero').addEventListener('click', () => {
   const m = S.meas; if (!m || m.N > 50){ toast('Stop the rotor first: zeroing compares both sensors at rest'); return; }
-  if (zeroNow(false)) toast(`Sensors zeroed: outlet − inlet = ${S.zero.dP.toFixed(1)} Pa, ${S.zero.dT.toFixed(2)} K`); else toast('Wait a second for readings at rest, then try again');
+  if (zeroNow(false)) toast(`Sensors zeroed: outlet − inlet = ${S.zero.dP.toFixed(1)} Pa, ${S.zero.dT.toFixed(2)} K`); else toast(zeroWait() || 'Wait a second for readings at rest, then try again');
 });
 $('#btn-baseline').addEventListener('click', () => {
   S.base = {p: S.kf.x[0], t: S.kf.x[1], m: 1}; Object.keys(S.cus).forEach(k => S.cus[k] = {hi: 0, lo: 0});
@@ -1993,7 +2007,7 @@ function renderKPIs(){
     kpi('Motor winding', T, fmt(S.motEst.Tw, 0), ' °C', `steady ${fmt(mSteady, 0)} °C (limit ${DRIVE.Tlim})`, S.motEst.Tw > DRIVE.Tlim ? 'alarm' : mSteady > DRIVE.Tlim ? 'warn' : 'ok'),
     kpi('PLA casing max', T, fmt(casMax, 1), ' °C', `steady ${fmt(casSt, 1)} °C (limit ${PLA_LIMIT})`, casMax > PLA_LIMIT ? 'alarm' : casSt > PLA_LIMIT ? 'warn' : 'ok'),
     kpi('Mechanical drag', T, L ? fmt(L.Tf5k*1000, 1) : '–', L ? ' mN·m' : '', L ? `${fmt(L.ratio, 2)}× healthy · at 5,000 rpm · coast-down` : (S.cd.active ? 'coast-down running…' : 'run a coast-down test'), L ? (L.ratio > 2.5 ? 'alarm' : L.ratio > 1.5 ? 'warn' : 'ok') : ''),
-    kpi('Sensor zero', '', S.zero.ok ? fmt(S.zero.dP, 1) : '–', S.zero.ok ? ' Pa' : '', S.zero.ok ? `outlet − inlet at rest · ${fmt(S.zero.dT, 2)} K${S.zero.auto ? ' · auto' : ''}` : 'stop the rotor for 5 s', S.zero.ok ? 'ok' : 'warn'),
+    kpi('Sensor zero', '', S.zero.ok ? fmt(S.zero.dP, 1) : '–', S.zero.ok ? ' Pa' : '', S.zero.ok ? `outlet − inlet at rest · ${fmt(S.zero.dT, 2)} K${S.zero.auto ? ' · auto' : ''}` : S.source === 'live' ? 'waits for settled sensors, rotor stopped' : 'stop the rotor for 5 s', S.zero.ok ? 'ok' : 'warn'),
   ].join('');
   $('#kpis').innerHTML = html;
   $('#dev-table tbody').innerHTML = S.devRows.map(([name, ev, mv, d, key, z]) => {
