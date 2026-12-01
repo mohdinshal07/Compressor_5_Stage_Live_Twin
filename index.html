@@ -175,6 +175,8 @@ table.t tr:last-child td{border-bottom:0}
 .live-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:10px 16px 0;padding:8px 12px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
 .live-bar #sh-msg{flex:1 1 260px;min-width:0;color:var(--ink-2)} .live-btns{display:flex;flex-wrap:wrap;gap:6px}
 .live-bar [hidden]{display:none!important}
+.serial-card{margin-bottom:14px} .serial-card #ser-out{height:210px;max-height:none;overflow:auto;white-space:pre;margin:8px 0} .serial-card #ser-out[hidden]{display:none}
+.viewer.stale #ser-out{opacity:.5}
 .viewer #stop-btn,.viewer #run-btn,.viewer #src-chip,.viewer #speed-seg,.viewer .op-only,.viewer .tabs a[data-view="rig"]{display:none!important}
 .viewer.stale #kpis,.viewer.stale #sim,.viewer.stale #dev-table,.viewer.stale #health,.viewer.stale #live-charts{opacity:.4;filter:grayscale(1)}
 </style>
@@ -220,6 +222,15 @@ table.t tr:last-child td{border-bottom:0}
 
 <!-- ============================================================== LIVE TWIN -->
 <section class="view" id="view-twin">
+  <div class="card serial-card">
+    <div class="card-h"><h2>Live serial monitor</h2>
+      <div class="tools"><span class="chip" id="ser-chip" role="status">Not connected</span>
+        <button class="btn sm" type="button" id="ser-pause">Pause</button>
+        <button class="btn sm" type="button" id="ser-clear">Clear</button></div></div>
+    <p class="small muted" id="ser-msg"></p>
+    <pre class="console" id="ser-out" tabindex="0" aria-label="Lines from the ESP32" hidden></pre>
+    <p class="small faint">Readings as sent by the ESP32. <b>The speed sensor has not been verified: do not use the speed, or anything calculated from it, as a result.</b></p>
+  </div>
   <div class="grid-main">
     <div class="stack">
       <div class="card">
@@ -290,7 +301,9 @@ table.t tr:last-child td{border-bottom:0}
             <div class="row"><input type="range" id="in-lim" min="3000" max="14000" step="250" value="10500"><span class="val" id="v-lim">10,500 rpm</span></div>
           </div>
           <div id="amb-ctl">
-            <label for="in-ta">Room temperature (virtual rig)</label>
+            <label for="in-cap">Throttle cap (virtual rig; the real ESP32 with firmware 2.2 starts at 1250 µs)</label>
+            <div class="row"><input type="range" id="in-cap" min="1000" max="2000" step="10" value="2000"><span class="val" id="v-cap">2000 µs</span></div>
+            <label for="in-ta" style="margin-top:8px">Room temperature (virtual rig)</label>
             <div class="row"><input type="range" id="in-ta" min="5" max="45" step="0.5" value="25"><span class="val" id="v-ta">25.0 °C</span></div>
             <label for="in-pa" style="margin-top:8px">Room pressure (virtual rig)</label>
             <div class="row"><input type="range" id="in-pa" min="90" max="105" step="0.05" value="100.9"><span class="val" id="v-pa">100.90 kPa</span></div>
@@ -575,12 +588,14 @@ const DRIVE = {KV: 790, Rm: 0.030, Rw: 0.012, I0ref: 1.2, I0rpm: 11000, VocFull:
   U0: 1070, U1: 1940, Icont: 60, J: 4.0e-4, c0: 0.010, c1: 1.5e-6, Cw: 70, Gwa: 0.9, Tlim: 100, capAh: 5.0, usable: 0.8};
 DRIVE.KVr = DRIVE.KV*2*Math.PI/60; DRIVE.Kt = 1/DRIVE.KVr; DRIVE.R = DRIVE.Rm + DRIVE.Rw;
 const PLA_LIMIT = 55, T_LAG = 5.0, DT = 0.1, K_REC_DEFAULT = 0.8;
-const FW = {US_MIN: 1000, US_MAX: 2000, US_SPIN: 1150, FF_FULL: 11000};       // emulated ESP32 constants (match the firmware)
-const FLAG = {KNOB_LOST: 1, HOST_LOST: 2, OVERSPEED: 4, NO_RPM: 8, STALL: 16, NO_INLET: 32, NO_OUTLET: 64, DISARMED: 128, LIMITING: 256, OVERLOAD: 512};
+const FW = {US_MIN: 1000, US_MAX: 2000, US_SPIN: 1150, US_NORPM: 1200, CAP_DEFAULT: 1250, FF_FULL: 11000};       // emulated ESP32 constants (match the firmware)
+const FLAG = {KNOB_LOST: 1, HOST_LOST: 2, OVERSPEED: 4, NO_RPM: 8, STALL: 16, NO_INLET: 32, NO_OUTLET: 64, DISARMED: 128, LIMITING: 256, OVERLOAD: 512, LOOP_LOST: 1024, RPM_BAD: 2048}, FLAG_HARD = 1024 | 2048, FLAG_ALL = 4095;
 const FLAG_TEXT = {1: 'Knob (servo tester) signal lost: throttle held at minimum', 2: 'Twin heartbeat lost: ESP32 returned to knob control', 4: 'Over-speed: ESP32 latched a STOP',
   8: 'No rpm pulses while the throttle was open: ESP32 latched a STOP (IR sensor lost or rotor stuck)', 16: 'Speed collapsed at constant throttle: ESP32 latched a STOP (rub or bearing seizure)',
   32: 'Inlet BME680 not found on I2C', 64: 'Outlet BME280 not found on I2C', 128: 'ESC not armed: turn the knob to minimum for 1 s', 256: 'Speed limiter active',
-  512: 'Overload: speed far below what the throttle should give for 2 s. ESP32 latched a STOP (heavy drag, rub or a jammed rotor)'};
+  512: 'Overload: speed far below what the throttle should give for 2 s. ESP32 latched a STOP (heavy drag, rub or a jammed rotor)',
+  1024: 'Control loop froze: the guard timer cut the throttle. Disconnect the battery and find the cause before RESET',
+  2048: 'Unstable speed reading: ESP32 latched a STOP (IR sensor fault or a jerking motor). Disconnect the battery and check both before RESET'};
 
 const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
 const lerp = (a, b, t) => a + (b - a)*t;
@@ -721,7 +736,7 @@ const FAULTS = {
 /* ------------------------------------------------------------------ state */
 const S = {
   t: 0, running: true, speed: 1, source: 'rig', ctl: 'knob',
-  knob: 1000, Nset: 6000, PRset: 1.015, lim: 10500, phi: 1.0, TaC: 25, PaK: 100.9, RHi: 45, fault: 'none', sev: 0.5, krec: K_REC_DEFAULT, VocUser: 16.2,
+  knob: 1000, Nset: 6000, PRset: 1.015, lim: 10500, cap: 2000, phi: 1.0, TaC: 25, PaK: 100.9, RHi: 45, fault: 'none', sev: 0.5, krec: K_REC_DEFAULT, VocUser: 16.2,
   // truth of the virtual rig
   rig: {w: 0, Tw: 25, Ah: 0, soc: 0.95, Tin: 25, Tout: 25, tf: 0, offIn: 38, offOut: -51},
   fw: fwInit(),
@@ -758,35 +773,43 @@ function kfUpdate(i, y, H, R, q){
 function cusum(key, z, kappa = 0.5){ const c = S.cus[key] || (S.cus[key] = {hi: 0, lo: 0}); if (!isFinite(z)) return c; c.hi = Math.max(0, c.hi + z - kappa); c.lo = Math.max(0, c.lo - z - kappa); return c; }
 const CUSUM_H = 8;
 
-/* ------------------------------------------------------------------ emulated ESP32 (control and stop rules of firmware 2.x; arming, knob loss and raw knob mapping are not emulated) */
-function fwInit(){ return {mode: 'MAN', prev: 'MAN', u: 1000, uFilt: 1000, tgt: 0, limTrim: 0, autoI: 0, autoOut: 1000, flags: 0, spinT: 0, overT: 0, stopMin: 0, now: 0, hist: []}; }
+/* ------------------------------------------------------------------ emulated ESP32 (control and stop rules of firmware 2.2; the loop guard, arming, knob loss and raw knob mapping are not emulated) */
+function fwInit(){ return {mode: 'MAN', prev: 'MAN', u: 1000, uFilt: 1000, tgt: 0, limTrim: 0, autoI: 0, autoOut: 1000, flags: 0, spinT: 0, overT: 0, stopMin: 0, now: 0, hist: [], jit: {ext: 0, score: 0, dir: 0}}; }
+// RPM_BAD check of firmware 2.2: repeated speed reversals of more than about 30 % (see speedErratic in the sketch)
+function speedErratic(j, n, dt){
+  j.score = Math.max(j.score - 0.5*dt, 0);
+  if (j.dir >= 0){ if (n >= j.ext) j.ext = n; else if (n < 0.70*j.ext - 150){ j.dir = -1; j.ext = n; j.score += 1; } }
+  else if (n <= j.ext) j.ext = n; else if (n > 1.43*j.ext + 150){ j.dir = 1; j.ext = n; j.score += 1; }
+  return j.score >= 3;
+}
 function fwStep(dt, rpm, knob, hostOk){
-  const f = S.fw, LATCHED = FLAG.OVERSPEED | FLAG.NO_RPM | FLAG.STALL | FLAG.OVERLOAD;
+  const f = S.fw, LATCHED = FLAG.OVERSPEED | FLAG.NO_RPM | FLAG.STALL | FLAG.OVERLOAD | FLAG_HARD;
   f.now += dt; f.flags &= LATCHED | FLAG.HOST_LOST;
   // speed at least s seconds ago (history excludes this step, as on the ESP32)
   const ago = s => { for (let k = f.hist.length - 1; k >= 0; k--) if (f.now - f.hist[k][0] >= s - 1e-6) return {n: f.hist[k][1], age: f.now - f.hist[k][0]}; return {n: 0, age: f.now}; };
   const push = () => { f.hist.push([f.now, rpm]); if (f.hist.length > 64) f.hist.shift(); };
   const stop = why => { f.mode = 'STOP'; f.flags |= why; f.u = FW.US_MIN; f.autoI = 0; f.autoOut = FW.US_MIN; };
   if (f.mode === 'STOP'){
-    f.stopMin = knob < 1080 ? f.stopMin + dt : 0;
+    f.stopMin = knob < 1080 && !(f.flags & FLAG_HARD) ? f.stopMin + dt : 0;
     if (f.stopMin > 2){ f.mode = 'MAN'; f.flags &= ~LATCHED; f.stopMin = 0; f.limTrim = 0; }
   } else f.stopMin = 0;
   if (f.mode === 'AUTO' && !hostOk){ f.mode = 'MAN'; f.flags |= FLAG.HOST_LOST; f.tgt = 0; f.autoI = 0; }
   if (f.mode === 'AUTO' && f.prev !== 'AUTO'){ f.autoOut = f.u; f.flags &= ~FLAG.HOST_LOST; }
   f.prev = f.mode;
-  if (f.mode !== 'MAN' && f.mode !== 'AUTO'){ f.u = f.uFilt = FW.US_MIN; f.spinT = f.overT = 0; push(); return; }
-  let cmd = knob;
+  if (f.mode !== 'MAN' && f.mode !== 'AUTO'){ f.u = f.uFilt = FW.US_MIN; f.spinT = f.overT = 0; f.jit = {ext: rpm, score: 0, dir: 0}; push(); return; }
+  const top = Math.min(knob, S.cap);                                  // the knob and the throttle cap are the upper limits
+  let cmd = top;
   if (f.mode === 'AUTO'){                                              // feed-forward + PI; the knob stays the upper limit
     const ff = 1070 + (1940 - 1070)*(f.tgt/FW.FF_FULL), e = f.tgt - rpm, u = ff + 0.020*e + f.autoI;
-    if (u > FW.US_MIN && u < knob) f.autoI += 0.060*e*dt; f.autoI = clamp(f.autoI, -300, 300);
-    const rate = 300*dt; f.autoOut += clamp(u - f.autoOut, -rate, rate); cmd = f.tgt < 100 ? FW.US_MIN : Math.min(f.autoOut, knob);
+    if (u > FW.US_MIN && u < top) f.autoI += 0.060*e*dt; f.autoI = clamp(f.autoI, -300, 300);
+    const rate = 300*dt; f.autoOut += clamp(u - f.autoOut, -rate, rate); cmd = f.tgt < 100 ? FW.US_MIN : Math.min(f.autoOut, top);
     if (f.tgt < 100) f.autoOut = FW.US_MIN;
   }
   const a2 = ago(0.2), lead = rpm + 0.3*Math.max((rpm - a2.n)/Math.max(a2.age, 0.02), 0);      // speed expected in 0.3 s
   if (rpm > S.lim) f.limTrim -= (0.05*(rpm - S.lim) + 20)*dt*10; else if (rpm < S.lim - 300) f.limTrim += 150*dt;
   f.limTrim = clamp(f.limTrim, -900, 0);
   if (f.limTrim < -1 || (lead > S.lim && cmd > f.u)) f.flags |= FLAG.LIMITING;
-  cmd = Math.min(cmd, knob + f.limTrim);
+  cmd = Math.min(cmd, top + f.limTrim);
   if (cmd > f.u) cmd = lead > S.lim ? f.u : Math.min(cmd, f.u + 600*dt);                      // soft start and look-ahead
   cmd = Math.max(cmd, FW.US_MIN);
   f.uFilt += (cmd - f.uFilt)*Math.min(dt/0.8, 1);
@@ -794,10 +817,11 @@ function fwStep(dt, rpm, knob, hostOk){
   const old = ago(0.5).n, nExp = FW.FF_FULL*Math.max(f.uFilt - 1070, 0)/(1940 - 1070);
   if (rpm > S.lim + 1000) stop(FLAG.OVERSPEED);
   else {
-    f.spinT = cmd > FW.US_SPIN + 100 && rpm < 1 ? f.spinT + dt : 0;
+    f.spinT = cmd > FW.US_NORPM && rpm < 1 ? f.spinT + dt : 0;
     if (f.spinT > 2) stop(FLAG.NO_RPM);
     f.overT = cmd > 1300 && f.uFilt > 1300 && rpm > 1 && rpm < 0.6*nExp && Math.abs(rpm - old) < 0.05*rpm ? f.overT + dt : 0;
     if (f.mode !== 'STOP' && f.overT > 2) stop(FLAG.OVERLOAD);
+    if (cmd > FW.US_SPIN){ if (speedErratic(f.jit, rpm, dt)) stop(FLAG.RPM_BAD); } else f.jit = {ext: rpm, score: 0, dir: 0};
     if (f.mode !== 'STOP' && old > 3000 && rpm < 0.65*old && cmd > 1250 && cmd >= f.uFilt - 10) stop(FLAG.STALL);
   }
   if (f.mode !== 'STOP') f.u = clamp(cmd, FW.US_MIN, FW.US_MAX);
@@ -813,7 +837,7 @@ function measureRig(dt){
   const Tload = w => { const r = aeroTorque(w, S.phi, TaK, Pa); return r*(h.t*h.m) + dragT(w, hf); };
   let pc = null;
   for (let k = 0; k < 5; k++){                                            // firmware runs every 20 ms
-    const rpmS = R.w*30/Math.PI;
+    let rpmS = R.w*30/Math.PI; if (f.irdrop && rpmS > 500 && rnd() < f.irdrop(s)) rpmS *= 0.5;    // the firmware sees the bad readings too
     fwStep(0.02, rpmS, S.knob, true);
     pc = driveAdvance(R, S.fw.u, Voc, Tload, 0.02);
   }
@@ -980,7 +1004,8 @@ function status(key){
 function evaluateAlarms(meas, est, z){
   const out = [], st = k => status(k), fl = meas.flags || 0;
   Object.entries(FLAG_TEXT).forEach(([bit, txt]) => { const b = +bit; if (fl & b) out.push([b === FLAG.LIMITING || b === FLAG.DISARMED ? 'warn' : b >= FLAG.NO_INLET && b <= FLAG.NO_OUTLET ? 'warn' : 'alarm', txt]); });
-  if (meas.fw === 'STOP') out.push(['alarm', 'ESP32 is in STOP. Find the cause, then send RESET or hold the knob at minimum for 2 s.']);
+  if (meas.fw === 'STOP') out.push(['alarm', S.source === 'rig' && fl & FLAG_HARD ? 'Virtual ESP32 is in STOP. This stop does not clear from the knob: remove the fault, then press Reset rig.' : fl & FLAG_HARD ? 'ESP32 is in STOP. This stop does not clear from the knob: find the cause with the battery disconnected, then send RESET.' : 'ESP32 is in STOP. Find the cause, then send RESET or hold the knob at minimum for 2 s.']);
+  if (meas.lp > 20) out.push(['warn', `ESP32 control loop is slow: ${meas.lp.toFixed(0)} ms (normally well below 20 ms). Speed readings and stops may be unreliable. Do not run the motor.`]);
   if (S.source === 'live' && S.live && S.live.stale) out.push(['alarm', 'No telemetry from the ESP32 for more than 1 s.']);
   if (S.surge > 0) out.push(['alarm', 'Surge: the operating point is beyond the surge line. Open the outlet or lower the speed.']);
   else if (est.SM < 0.03 && meas.N > 3000) out.push(['warn', `Surge margin ${(est.SM*100).toFixed(1)} %: close to surge.`]);
@@ -1404,7 +1429,7 @@ async function linkConnect(){
       : e && e.name === 'NotFoundError' ? 'No port chosen.' : 'Could not open the port: ' + (e && e.message ? e.message : e);
     LINK.port = null; return false;
   }
-  LINK.connected = true; LINK.error = ''; LINK.queue = []; LINK.lastRx = performance.now(); LINK.lastT = null; LINK.last = null; LINK.limReq = null;
+  LINK.connected = true; LINK.error = ''; LINK.queue = []; LINK.lastRx = performance.now(); LINK.lastT = null; LINK.last = null; LINK.limReq = null; serialClear();
   const enc = new TextEncoderStream(); enc.readable.pipeTo(LINK.port.writable).catch(() => {}); LINK.writer = enc.writable.getWriter();
   linkSend('INFO');
   readLoop();
@@ -1423,7 +1448,19 @@ async function readLoop(){
   } catch (e){ LINK.error = 'Link lost: ' + (e.message || e); }
   linkClosed();
 }
+// firmware 2.0 prints its Wi-Fi password at start-up: hide it before a line is shown or stored
+function safeLine(line){
+  line = line.slice(0, 800);
+  if (!/pass|ssid|"open"/i.test(line)) return line;
+  let d; try { d = JSON.parse(line); } catch (e){ return '[Wi-Fi line hidden]'; }
+  if (d && typeof d === 'object') Object.keys(d).forEach(k => { if (/pass/i.test(k)) d[k] = '[hidden]'; });
+  return JSON.stringify(d);
+}
+const SERIAL = {lines: [], max: 300, paused: false, dirty: false, view: ''};
+function serialAdd(text){ if (SERIAL.paused) return; SERIAL.lines.push(text); if (SERIAL.lines.length > SERIAL.max) SERIAL.lines.splice(0, SERIAL.lines.length - SERIAL.max); SERIAL.dirty = true; }
+function serialClear(){ SERIAL.lines = []; SERIAL.dirty = true; }
 function handleLine(line){
+  line = safeLine(line); serialAdd(line);
   if (!line.startsWith('{')){ linkLog('←', line); return; }
   let d; try { d = JSON.parse(line); } catch (e){ return; }
   if (d.info){ LINK.info.push(d); linkLog('←', line); return; }
@@ -1432,7 +1469,8 @@ function handleLine(line){
   if (LINK.rec) LINK.rec.rows.push(rowFromMsg(d));
 }
 function rowFromMsg(d){
-  return {t: d.t/1000, N: d.N, u: d.u, knob: d.k, fw: d.m, Pin: d.Pi, Tin: d.Ti, RHin: d.RHi, Pout: d.Po, Tout: d.To, Vb: d.Vb, lim: d.lim, tgt: d.tgt, flags: d.f};
+  return {t: d.t/1000, N: d.N, u: d.u, knob: d.k, fw: d.m, Pin: d.Pi, Tin: d.Ti, RHin: d.RHi, Pout: d.Po, Tout: d.To, Vb: d.Vb, lim: d.lim, tgt: d.tgt, flags: d.f,
+    cap: d.cap ?? null, lp: d.lp ?? null, le: d.le ?? null, ic: d.ic ?? null, ix: d.ix ?? null, iw: d.iw ?? null, il: d.il ?? null};
 }
 function measFromMsg(d){ return Object.assign(rowFromMsg(d), {t: S.t, phi: S.phi, kind: 'meas'}); }
 async function linkSend(cmd){
@@ -1584,13 +1622,26 @@ async function shareStart(){
   renderShare(); toast('Sharing the live readings. Keep this tab visible.');
 }
 const numOr = v => typeof v === 'number' && isFinite(v) ? v : null;
-const ROW_KEYS = ['t', 'N', 'u', 'k', 'Pi', 'Ti', 'RHi', 'Po', 'To', 'Vb', 'lim', 'tgt', 'f'], FW_MODES = ['BOOT', 'DIS', 'MAN', 'AUTO', 'STOP'], CUS_KEYS = ['dP', 'PR', 'T', 'N'];
+const FW_MODES = ['BOOT', 'DIS', 'MAN', 'AUTO', 'STOP'], CUS_KEYS = ['dP', 'PR', 'T', 'N'];
+const SERIAL_FMT = {t: 0, N: 0, u: 0, k: 0, m: 'mode', kr: 0, kd: 0, lp: 1, Pi: 2, Ti: 2, RHi: 1, Po: 2, To: 2, Vb: 2, lim: 0, tgt: 0, f: 0, z: 0, Nc: 0, dP: 1, dPp: 1, dT: 2, dTp: 2,
+  PR: 5, PRp: 5, mp: 4, Wp: 1, hp: 3, hT: 3, ic: 0, ix: 0, iw: 0, il: 0, le: 0, cap: 0, w: 'text'};
+// copies known fields only; a field the firmware did not send stays absent
+function cleanRow(d){
+  const r = {};
+  Object.keys(SERIAL_FMT).forEach(k => { const v = d[k], kind = SERIAL_FMT[k]; if (v === undefined) return;
+    if (kind === 'mode') r[k] = FW_MODES.includes(v) ? v : null;
+    else if (kind === 'text') r[k] = typeof v === 'string' ? v.replace(/[^\x20-\x7e]/g, '').replace(/["\\]/g, '').slice(0, 160) : null;
+    else r[k] = numOr(v); });
+  return r;
+}
+function serialText(r){
+  return '{' + Object.keys(SERIAL_FMT).filter(k => r[k] !== undefined).map(k => `"${k}":` + (r[k] === null ? 'null' : typeof r[k] === 'string' ? `"${r[k]}"` : r[k].toFixed(SERIAL_FMT[k]))).join(',') + '}';
+}
 // called for each telemetry line received over USB (driven by the serial data, not by a timer)
 function shareFeed(d){
   if (!SHARE.on) return;
   if (!usbLive()){ shareStop('Sharing stopped: the page left Live rig mode.'); return; }
-  const r = {m: FW_MODES.includes(d.m) ? d.m : null}; ROW_KEYS.forEach(k => r[k] = numOr(d[k]));
-  SHARE.rows.push(r); if (SHARE.rows.length > 20) SHARE.rows.shift();
+  SHARE.rows.push(cleanRow(d)); if (SHARE.rows.length > 20) SHARE.rows.shift();
   const now = performance.now();
   if (now - SHARE.last >= 500 && SHARE.cl.some(c => c.ready)){ SHARE.last = now; sharePublish({rows: SHARE.rows.splice(0)}); }
 }
@@ -1662,16 +1713,18 @@ function watchPump(){
     applyTwinState(p.tw);                                  // zero, outlet setting and baseline before the estimate
     p.rows.slice(-20).forEach(raw => {
       if (!raw || typeof raw !== 'object') return;
-      const r = {m: FW_MODES.includes(raw.m) ? raw.m : null}; ROW_KEYS.forEach(k => r[k] = numOr(raw[k]));
+      const r = cleanRow(raw);
       if (r.t == null || r.N == null || r.N < 0 || r.N > 60000) return;
       const dt = WATCH.lastT == null ? DT : clamp((r.t - WATCH.lastT)/1000, 0.02, 1.0); WATCH.lastT = r.t;
-      r.f = r.f == null ? 0 : r.f & 1023;
+      serialAdd(serialText(r));
+      r.f = r.f == null ? 0 : r.f & FLAG_ALL;
       step(measFromMsg(r), dt);
     });
     applyTwinState(p.tw);                                  // the operator's filter state is the reference, also for late joiners
   }
 }
 function clearReadout(){
+  serialClear();
   S.meas = S.est = S.mest = null; S.devRows = []; S.alarms = []; HIST.clear();
   ['#kpis', '#dev-table tbody', '#health', '#alarms', '#sim-banner'].forEach(q => $(q).innerHTML = '');
 }
@@ -1689,7 +1742,22 @@ function watchStart(id){
   renderShare();
 }
 function watchClose(){ WATCH.gen++; WATCH.on = false; WATCH.cl.forEach(c => c.close()); WATCH.cl = []; WATCH.q = []; document.body.classList.remove('viewer', 'stale'); }
-function watchStop(){ if (!WATCH.on) return; watchClose(); setSource('rig'); renderShare(); }
+function watchStop(){ if (!WATCH.on) return; watchClose(); serialClear(); setSource('rig'); renderShare(); }
+
+/* ------------------------------------------------------------------ live serial monitor */
+function renderSerial(){
+  const chip = $('#ser-chip'), msg = $('#ser-msg'), out = $('#ser-out'); let s;
+  if (WATCH.on) s = !WATCH.n ? ['warn', 'Waiting', 'Lines appear when the operator shares live readings.'] : WATCH.ended ? ['warn', 'Ended', 'The operator stopped sharing. These lines are not live.']
+    : watchStale() ? ['alarm', 'NOT LIVE', 'No new lines for more than 3 s. These lines are old.'] : ['ok', 'LIVE', 'Reading lines relayed from the ESP32, about twice a second. View-only. Start-up and status messages are not shared.'];
+  else if (LINK.connected) s = performance.now() - LINK.lastRx > 1500 ? ['alarm', 'NOT LIVE', 'The USB port is open, but no readings are arriving.'] : ['ok', 'LIVE', SHARE.on ? 'Lines from the ESP32 over USB. The reading lines are also being shared with viewers.' : 'Lines from the ESP32 over USB. Press Share live readings to show the reading lines to viewers.'];
+  else s = ['', 'Not connected', SERIAL.lines.length ? 'The ESP32 is disconnected. These lines are old.' : 'Connect the ESP32 on the Rig link tab. Simulated readings are never shown here.'];
+  if (SERIAL.paused) s = ['warn', 'Paused', 'Paused: new lines are skipped here. This does not stop the ESP32, the motor or sharing.'];
+  chip.className = 'chip ' + s[0]; if (chip.textContent !== s[1]) chip.textContent = s[1]; if (msg.textContent !== s[2]) msg.textContent = s[2];
+  if (!SERIAL.dirty) return; SERIAL.dirty = false;
+  const end = out.hidden || out.scrollHeight - out.scrollTop - out.clientHeight < 40, left = out.scrollLeft;
+  out.hidden = !SERIAL.lines.length; out.textContent = SERIAL.lines.join('\n');           // textContent: lines can never run as page code
+  if (end) out.scrollTop = out.scrollHeight; out.scrollLeft = left;
+}
 
 /* ------------------------------------------------------------------ live bar */
 function viewerLink(){ const base = /^https?:$/.test(location.protocol) ? location.origin + location.pathname : SITE_URL; return base + '?live=' + SHARE.id; }
@@ -1720,7 +1788,9 @@ function shareInit(){
   $('#sh-copy').addEventListener('click', () => copyText(viewerLink(), 'Viewer link'));
   $('#sh-watch').addEventListener('click', () => watchStart(WATCH_LINK)); $('#sh-leave').addEventListener('click', watchStop);
   window.addEventListener('pagehide', () => { if (SHARE.on) shareStop(); });
-  setInterval(renderShare, 500); renderShare();
+  $('#ser-pause').addEventListener('click', () => { SERIAL.paused = !SERIAL.paused; $('#ser-pause').textContent = SERIAL.paused ? 'Resume' : 'Pause'; renderSerial(); });
+  $('#ser-clear').addEventListener('click', () => { serialClear(); renderSerial(); });
+  setInterval(renderShare, 500); renderShare(); setInterval(renderSerial, 200); renderSerial();
   if (WATCH_LINK) watchStart(WATCH_LINK);
 }
 
@@ -1800,6 +1870,7 @@ bindRange('#in-n', '#v-n', v => `${v.toLocaleString()} rpm`, v => S.Nset = v);
 bindRange('#in-pr', '#v-pr', v => v.toFixed(4), v => S.PRset = v);
 function showLimit(v){ S.lim = v; $('#in-lim').value = v; $('#v-lim').textContent = `${Math.round(v).toLocaleString()} rpm`; $('#in-n').max = v; if (+$('#in-n').value > v) setRange('#in-n', v); }
 $('#in-lim').addEventListener('input', e => requestLimit(+e.target.value)); showLimit(+$('#in-lim').value);
+bindRange('#in-cap', '#v-cap', v => `${v} µs`, v => S.cap = v);
 bindRange('#in-ta', '#v-ta', v => `${v.toFixed(1)} °C`, v => S.TaC = v);
 bindRange('#in-pa', '#v-pa', v => `${v.toFixed(2)} kPa`, v => S.PaK = v);
 bindRange('#in-phi', '#v-phi', v => `${Math.round(v*100)} %`, v => S.phi = v);
@@ -1838,6 +1909,9 @@ function startCoastTest(){
   if (S.source === 'replay'){ toast('Coast-down tests run on the virtual or the live rig. In a replayed log, throttle cuts are analysed automatically.'); return; }
   if (S.source === 'live' && !LINK.connected){ toast('Connect the ESP32 first (Rig link tab)'); return; }
   const N = clamp(+$('#in-cdn').value || 8000, 4000, Math.min(12000, S.lim - 300));
+  const cap = S.source === 'live' ? (LINK.last ? LINK.last.cap : null) : S.cap, need = Math.ceil(1070 + 870*N/FW.FF_FULL);
+  if (cap != null && cap < need){ toast(`This test needs about ${need} µs, but the throttle cap is ${Math.round(cap)} µs. ${S.source === 'live' ? 'Do not raise the cap until the speed sensor has been checked with a second tachometer.' : 'Raise the virtual throttle cap first.'}`); return; }
+  if (S.source === 'live' && LINK.last && LINK.last.lp > 20){ toast('The ESP32 control loop is slow, so the speed readings may be wrong. Do not run the motor.'); return; }
   if (S.source === 'rig' && S.knob < 1900){ setRange('#in-knob', 2000); }
   if (S.source === 'live') toast('Turn the real knob fully up: the ESP32 caps the throttle at the knob position.');
   S.cd.test = {phase: 'spin', N, t: 0, hold: 0};
@@ -2061,7 +2135,9 @@ function renderRig(force){
   $('#link-msg').textContent = LINK.error || (serialSupported() ? (LINK.connected ? (live ? 'Telemetry drives the twin.' : 'Connected. Choose “Live rig” as the data source on the Live twin tab to drive the twin.') : 'Not connected. Press Connect, then choose the ESP32 port.') : 'This browser has no Web Serial: use Chrome or Edge on a computer, or log with serial_logger.py and load the CSV under Design & data.');
   const m = S.meas, d = LINK.queue, rows = [
     ['Messages received', LINK.n.toLocaleString()], ['ESP32 mode', live && m ? m.fw || '–' : '–'], ['Flags', live && m ? (m.flags ? Object.entries(FLAG_TEXT).filter(([b]) => m.flags & +b).map(([, t]) => t.split(':')[0]).join('; ') : 'none') : '–'],
-    ['Speed limit on the ESP32', live && m && m.lim ? `${Math.round(m.lim).toLocaleString()} rpm` : '–'], ['AUTO target sent', live && S.tgtCmd != null ? `${Math.round(S.tgtCmd).toLocaleString()} rpm` : '–']];
+    ['Speed limit on the ESP32', live && m && m.lim ? `${Math.round(m.lim).toLocaleString()} rpm` : '–'], ['AUTO target sent', live && S.tgtCmd != null ? `${Math.round(S.tgtCmd).toLocaleString()} rpm` : '–'],
+    ['Throttle cap', live && m && m.cap != null ? `${fmt(m.cap, 0)} µs` : '–'], ['Control loop (normally well below 20 ms)', live && m && m.lp != null ? `${fmt(m.lp, 1)} ms` : '–'], ['Longest ESC update', live && m && m.le != null ? `${fmt(m.le, 0)} µs` : '–'],
+    ['IR marks seen / rejected', live && m && m.ic != null ? `${fmt(m.ic, 0)} / ${fmt(m.ix, 0)}` : '–'], ['Last IR mark width', live && m && m.iw != null ? `${fmt(m.iw, 0)} µs` : '–'], ['IR level now', live && m && m.il != null ? (m.il ? 'no mark' : 'mark') : '–']];
   $('#link-table').innerHTML = `<tbody>${rows.map(r => `<tr><td>${r[0]}</td><td class="n">${esc(r[1])}</td></tr>`).join('')}</tbody>`;
   // coast-down
   const runs = S.cd.runs.concat(REC.coast.filter(r => !S.cd.runs.some(q => q.at === r.at))).slice(0, 40), L = S.cd.last;
